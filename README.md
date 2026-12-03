@@ -1,107 +1,94 @@
-# DevOps na Prática — Fase 1 | API de Planos
+# DevOps na Prática — API de Planos (PUCRS)
 
-Projeto didático de **integração contínua (CI)** e **infraestrutura como código (IaC)**. O exemplo escolhido é uma pequena API HTTP para consultar planos de internet. Não é um sistema de produção e não utiliza dados reais nem banco de dados.
+[![CI/CD - API de Planos](https://github.com/nevezz19/DevOps_fase1/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/nevezz19/DevOps_fase1/actions/workflows/ci-cd.yml)
 
-> **Importante:** personalize o projeto, revise os arquivos e substitua o link do repositório na apresentação pela sua URL real. Este ZIP **não está publicado no GitHub** e os workflows ainda precisam ser executados na sua conta.
+Projeto didático da disciplina **DevOps na Prática**: uma pequena API HTTP em Java 21 usada para demonstrar o ciclo DevOps completo.
 
-## Requisitos
-
-- Java 21 e Maven 3.9+ para rodar testes localmente.
-- Docker Desktop (ou Docker Engine) em execução para provisionar a infraestrutura local.
-- Terraform 1.5+ e Git para versionar o projeto.
-- Conta GitHub para receber o pipeline em `.github/workflows/ci.yml`.
-
-## Funcionalidades de demonstração
-
-| Método | Endpoint | Resultado |
+| Fase | Escopo | Entregue em |
 |---|---|---|
-| GET | `/health` | `{"status":"UP"}` |
-| GET | `/planos` | Lista de três planos fictícios em JSON |
-| Outros métodos em `/health` e `/planos` | — | HTTP 405 |
+| **1 — Configuração e Automação Inicial** | Repositório, CI no GitHub Actions, testes JUnit, Docker, Terraform | `ci-cd.yml` (jobs `testes-build`, `validar-iac`), `infra/` |
+| **2 — Entrega Contínua, Monitoramento e Segurança** | CD com GHCR, staging (Compose), produção (Kubernetes), scan de segurança, métricas, logs, rollback | `ci-cd.yml` (jobs de CD), `docker-compose.yml`, `k8s/`, `scripts/`, `monitoring/` |
 
-## Etapa 1 — Compilar e executar testes
+## Endpoints
+
+| Método | Rota | Resposta |
+|---|---|---|
+| GET | `/health` | `{"status":"UP"}` — usado por healthcheck e probes |
+| GET | `/planos` | três planos fictícios em JSON |
+| GET | `/info` | versão (sha do commit) e ambiente em execução — **Fase 2** |
+| GET | `/metrics` | métricas no formato Prometheus — **Fase 2** |
+| outros | qualquer rota acima | HTTP 405 |
+
+Cada requisição gera uma linha de **log estruturado em JSON** no stdout (lida por `docker logs` / `kubectl logs`).
+
+## Pipeline CI/CD (`.github/workflows/ci-cd.yml`)
+
+```
+push/PR ──► CI ─┬─ testes-build     mvn verify (10 testes) · JAR · docker build
+                ├─ validar-iac      terraform fmt/init/validate
+                └─ validar-deploy   shellcheck · docker compose config · kubeconform
+                      │  (só push na main ou tag v*)
+                      ▼
+            CD ── publicar-imagem   build · Trivy (gate CRITICAL) · push GHCR (sha-xxxxxxx, latest, vX.Y.Z)
+                      ▼
+                  deploy-staging    Docker Compose · smoke test · Prometheus coletando /metrics
+                      ▼
+                  deploy-producao   kind (Kubernetes) · rolling update 3 réplicas · smoke test
+                                    · simulação de falha → rollback automático
+```
+
+Pull requests executam apenas a CI. Para exigir **aprovação manual** antes de produção: *Settings → Environments → production → Required reviewers*.
+
+## Executar localmente
 
 ```bash
+# Testes
 mvn clean verify
+
+# Staging com Docker Compose (build local + smoke test)
+scripts/deploy-compose.sh
+docker compose --profile monitoring up -d      # + Prometheus em http://localhost:9090
+docker compose --profile monitoring down
+
+# Produção local com Kubernetes (kind)
+scripts/criar-cluster-kind.sh
+docker build --build-arg APP_VERSION=local -t devops-planos-api:local .
+KIND_CLUSTER=planos scripts/deploy-k8s.sh devops-planos-api:local local
+scripts/rollback-k8s.sh                         # volta para a revisão anterior
+
+# Infraestrutura da Fase 1 (Terraform + Docker)
+cd infra && terraform init && terraform apply
 ```
 
-São **6 testes JUnit 5**, incluindo testes unitários da regra de listagem e testes HTTP que inicializam o servidor com uma porta temporária. Os relatórios XML/TXT ficam em `target/surefire-reports/` após a execução.
+## Scripts
 
-Teste manual da aplicação:
+| Script | Função |
+|---|---|
+| `scripts/deploy-compose.sh [imagem] [versao]` | Deploy em staging com Compose (`--wait` pelo healthcheck) + smoke test |
+| `scripts/deploy-k8s.sh <imagem> [versao]` | Deploy no Kubernetes; aguarda rollout, roda smoke test e faz **rollback automático** se algo falhar |
+| `scripts/rollback-k8s.sh [revisao]` | Rollback manual para a revisão anterior ou uma específica |
+| `scripts/smoke-test.sh <url> [versao]` | Valida RF01–RF03, versão implantada e `/metrics` |
+| `scripts/criar-cluster-kind.sh` | Cria cluster Kubernetes local |
+| `scripts/testar.sh` / `scripts/subir-infra.sh` | Atalhos da Fase 1 (Maven e Terraform) |
 
-```bash
-java -jar target/devops-planos-api-1.0.0.jar
-curl http://localhost:8080/health
-curl http://localhost:8080/planos
-```
-
-## Etapa 2 — Provisionar com Terraform + Docker (sem AWS, sem custos de nuvem)
-
-Na pasta `infra/`, execute:
-
-```bash
-terraform init
-terraform fmt -check
-terraform validate
-terraform plan
-terraform apply
-```
-
-Confirme `yes` na execução do `apply`. Em outro terminal:
-
-```bash
-curl http://localhost:8080/health
-curl http://localhost:8080/planos
-```
-
-Para remover os recursos provisionados:
-
-```bash
-terraform destroy
-```
-
-O Terraform constrói a imagem do Dockerfile e cria um container com porta 8080 mapeada **somente para `127.0.0.1`**. Se já houver algo na porta 8080, use `terraform apply -var='host_port=8081'` (e `curl` na 8081). O Docker precisa estar aberto.
-
-## Etapa 3 — Criar o repositório GitHub
-
-1. Crie no GitHub um repositório chamado `devops-planos-api` (público ou acessível ao avaliador).
-2. Extraia o ZIP e, **dentro da pasta do projeto**, execute:
-
-```bash
-git init
-git add .
-git commit -m "feat: implementar API, testes, CI e Terraform"
-git branch -M main
-git remote add origin https://github.com/SEU_USUARIO/devops-planos-api.git
-git push -u origin main
-```
-
-3. Na aba **Actions**, verifique os dois jobs: `Testes, JAR e imagem Docker` e `Validar infraestrutura Terraform`.
-4. Faça capturas de tela do **repositório**, do **workflow concluído** e do **Terraform apply** local.
-5. Coloque o link real `https://github.com/SEU_USUARIO/devops-planos-api` no slide 7 do PPTX. No slide 8, registre o resultado real das execuções e, no slide 10, as evidências do IaC.
-
-Se o Git solicitar autenticação, siga o fluxo do seu GitHub (navegador, Git Credential Manager, SSH ou PAT). Não insira tokens nos arquivos do projeto.
-
-## Estrutura do projeto
+## Estrutura
 
 ```text
 .
-├── .github/workflows/ci.yml  # pipeline de CI
-├── Dockerfile                # imagem multiestágio Java 21
-├── infra/
-│   ├── versions.tf           # versão e provider Docker
-│   ├── main.tf               # imagem + container
-│   ├── variables.tf          # nome e porta
-│   └── outputs.tf            # URLs dos serviços
-├── scripts/                  # atalhos para testes e provisionamento
-├── src/main/java/           # aplicação HTTP
-├── src/test/java/           # seis testes JUnit 5
-└── pom.xml                   # dependências e build Maven
+├── .github/workflows/ci-cd.yml  # pipeline CI (Fase 1) + CD (Fase 2)
+├── Dockerfile                   # multiestágio, usuário não-root, HEALTHCHECK
+├── docker-compose.yml           # staging + Prometheus (profile monitoring)
+├── k8s/                         # namespace, configmap, deployment, service, hpa, pdb
+├── monitoring/prometheus.yml    # coleta de /metrics
+├── infra/                       # Terraform (Fase 1)
+├── scripts/                     # deploy, rollback, smoke test
+├── src/main/java/               # API HTTP + métricas + logs
+└── src/test/java/               # 10 testes JUnit 5
 ```
 
-## Escopo e limites
+## Segurança aplicada
 
-- A fase 1 cobre CI, build, testes e IaC; **não realiza deploy automático** no GitHub Actions (CD não é exigido na fase 1).
-- O workflow **valida** o Terraform, mas não executa `apply` no runner do GitHub. O `apply` deve ser feito no seu Docker local.
-- A listagem de planos é estática e propositalmente pequena: o foco do trabalho é DevOps, não regras de negócio completas.
-- Não publique credenciais, arquivos `.tfstate` ou informações pessoais no repositório.
+- Imagem escaneada pelo **Trivy**: o pipeline bloqueia vulnerabilidade CRÍTICA com correção disponível; relatórios ficam nos artefatos.
+- Container roda como usuário **10001** (não-root), filesystem **somente leitura**, sem capabilities, `no-new-privileges`.
+- Publicação no GHCR com o `GITHUB_TOKEN` efêmero do próprio job (nenhum segredo salvo no repositório); permissões mínimas por job.
+- Portas publicadas apenas em `127.0.0.1`.

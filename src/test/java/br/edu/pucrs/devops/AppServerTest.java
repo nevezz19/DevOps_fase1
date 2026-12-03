@@ -15,7 +15,7 @@ class AppServerTest {
 
     @BeforeAll
     static void iniciarServidor() throws Exception {
-        server = new AppServer(0); // porta efêmera, sem depender da 8080
+        server = new AppServer(0, "teste-1.0", "ci"); // porta efêmera, sem depender da 8080
         server.start();
     }
 
@@ -50,5 +50,37 @@ class AppServerTest {
     void metodoInvalidoDeveRetornar405() throws Exception {
         var response = chamar("/health", "POST");
         assertEquals(405, response.statusCode());
+    }
+
+    // ---- Fase 2: observabilidade e rastreabilidade do deploy ----
+
+    @Test
+    void infoDeveInformarVersaoEAmbiente() throws Exception {
+        var response = chamar("/info", "GET");
+        assertEquals(200, response.statusCode());
+        assertEquals("{\"app\":\"devops-planos-api\",\"versao\":\"teste-1.0\",\"ambiente\":\"ci\"}", response.body());
+    }
+
+    @Test
+    void metricsDeveExporContadoresNoFormatoPrometheus() throws Exception {
+        chamar("/planos", "GET");
+        var response = chamar("/metrics", "GET");
+        assertEquals(200, response.statusCode());
+        assertTrue(response.headers().firstValue("Content-Type").orElse("").startsWith("text/plain"));
+        assertTrue(response.body().contains("planos_http_requests_total{method=\"GET\",path=\"/planos\",status=\"200\"}"));
+        assertTrue(response.body().contains("planos_app_info{version=\"teste-1.0\"} 1"));
+    }
+
+    @Test
+    void metricsDeveContarRespostasDeErro() throws Exception {
+        chamar("/info", "DELETE");
+        var response = chamar("/metrics", "GET");
+        assertTrue(response.body().contains("planos_http_requests_total{method=\"DELETE\",path=\"/info\",status=\"405\"}"));
+    }
+
+    @Test
+    void variavelDeAmbienteInseguraDeveSerIgnorada() {
+        // variável inexistente → usa o padrão; o filtro de caracteres evita injeção nos JSON/métricas
+        assertEquals("padrao", AppServer.lerVariavel("VARIAVEL_QUE_NAO_EXISTE_123", "padrao"));
     }
 }

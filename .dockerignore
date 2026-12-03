@@ -6,3 +6,6 @@ target
 infra
 scripts
 *.md
+k8s
+monitoring
+docker-compose.yml

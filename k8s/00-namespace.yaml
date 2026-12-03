@@ -1,0 +1,7 @@
+# Namespace isola os recursos da aplicação dentro do cluster.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: planos
+  labels:
+    app.kubernetes.io/part-of: devops-planos

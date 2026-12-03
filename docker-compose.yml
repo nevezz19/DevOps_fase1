@@ -1,0 +1,54 @@
+# -----------------------------------------------------------------------------
+# Ambiente de STAGING / desenvolvimento com Docker Compose (Fase 2)
+#
+#   docker compose up -d --build --wait            → builda e sobe a API local
+#   IMAGE=ghcr.io/nevezz19/devops-planos-api:sha-xxxxxxx \
+#     docker compose up -d --no-build --wait       → sobe a imagem publicada no GHCR
+#   docker compose --profile monitoring up -d      → + Prometheus em :9090
+#   docker compose down                            → remove tudo
+# -----------------------------------------------------------------------------
+name: planos
+
+services:
+  api:
+    image: ${IMAGE:-devops-planos-api:local}
+    build:
+      context: .
+      args:
+        APP_VERSION: ${APP_VERSION:-local}
+    container_name: planos-api
+    environment:
+      APP_ENV: ${APP_ENV:-staging}
+    ports:
+      - "127.0.0.1:${HOST_PORT:-8080}:8080"   # exposto só no localhost (mesma regra da Fase 1)
+    restart: unless-stopped
+    # Healthcheck herdado do Dockerfile; "--wait" aguarda o estado healthy.
+    # Hardening do container:
+    read_only: true                # sistema de arquivos somente leitura
+    tmpfs:
+      - /tmp                       # a JVM precisa de /tmp gravável
+    cap_drop: [ALL]                # remove todas as capabilities do kernel
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 384M
+    logging:                       # rotação dos logs JSON (evita encher o disco)
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    container_name: planos-prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      api:
+        condition: service_healthy

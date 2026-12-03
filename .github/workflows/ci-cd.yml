@@ -1,0 +1,258 @@
+# =============================================================================
+# Pipeline CI/CD — API de Planos (DevOps na Prática / PUCRS)
+#
+# FASE 1 (CI) ........ testes-build, validar-iac
+# FASE 2 (CI) ........ validar-deploy            (scripts, Compose e manifests K8s)
+# FASE 2 (CD) ........ publicar-imagem → deploy-staging → deploy-producao
+#
+# Pull requests executam só a CI. Push na main (ou tag v*) executa CI + CD.
+# =============================================================================
+name: CI/CD - API de Planos
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: devops-planos-api
+
+jobs:
+  # ---------------------------------------------------------------- CI (Fase 1)
+  testes-build:
+    name: "CI · Testes, JAR e imagem Docker"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@v4
+      - name: Configurar Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Compilar e executar testes JUnit
+        run: mvn --batch-mode clean verify
+      - name: Publicar relatório dos testes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorios-junit
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+      - name: Criar imagem Docker (verificação de build)
+        run: docker build --build-arg APP_VERSION=ci -t devops-planos-api:ci .
+      - name: Publicar JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-jar
+          path: target/*.jar
+          if-no-files-found: error
+
+  validar-iac:
+    name: "CI · Validar Terraform"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@v4
+      - name: Instalar Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: '1.17.1'
+      - name: Verificar formatação
+        run: terraform fmt -check -recursive infra
+      - name: Inicializar sem backend remoto
+        working-directory: infra
+        run: terraform init -backend=false -input=false
+      - name: Validar os scripts IaC
+        working-directory: infra
+        run: terraform validate
+
+  # ---------------------------------------------------------------- CI (Fase 2)
+  validar-deploy:
+    name: "CI · Validar scripts, Compose e Kubernetes"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@v4
+      - name: ShellCheck nos scripts de deploy
+        run: shellcheck scripts/*.sh
+      - name: Validar docker-compose.yml
+        run: docker compose config --quiet
+      - name: Validar manifests Kubernetes (kubeconform)
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz | tar xz kubeconform
+          ./kubeconform -strict -summary k8s/
+
+  # ---------------------------------------------------------------- CD (Fase 2)
+  publicar-imagem:
+    name: "CD · Build, scan de segurança e push (GHCR)"
+    needs: [testes-build, validar-iac, validar-deploy]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write          # necessário para publicar no GitHub Container Registry
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      versao: ${{ steps.meta.outputs.versao }}
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@v4
+      - name: Definir nome e tags da imagem
+        id: meta
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"            # GHCR exige minúsculas
+          VERSAO="${GITHUB_SHA::7}"                       # versão = sha curto do commit
+          REPO="ghcr.io/${OWNER}/${IMAGE_NAME}"
+          {
+            echo "repo=${REPO}"
+            echo "versao=${VERSAO}"
+            echo "image=${REPO}:sha-${VERSAO}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build da imagem (tags sha-*, latest e semver)
+        run: |
+          TAGS=(-t "${{ steps.meta.outputs.image }}" -t "${{ steps.meta.outputs.repo }}:latest")
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then TAGS+=(-t "${{ steps.meta.outputs.repo }}:${GITHUB_REF_NAME}"); fi
+          docker build --build-arg APP_VERSION=${{ steps.meta.outputs.versao }} "${TAGS[@]}" .
+      # trivy-action v0.35.0 = única versão não afetada pelo incidente de supply chain
+      # de mar/2026 (CVE-2026-33634); publicada como release imutável.
+      - name: Segurança · Trivy (vulnerabilidades na imagem)
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          image-ref: ${{ steps.meta.outputs.image }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '0'
+          output: trivy-image.txt
+      - name: Segurança · Gate (bloqueia vulnerabilidade CRÍTICA corrigível)
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          image-ref: ${{ steps.meta.outputs.image }}
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          skip-setup-trivy: true
+      - name: Segurança · Trivy (configuração Dockerfile/K8s)
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+          output: trivy-config.txt
+          skip-setup-trivy: true
+      - name: Publicar relatórios de segurança
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorios-seguranca
+          path: trivy-*.txt
+          if-no-files-found: ignore
+      - name: Login no GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Push da imagem
+        run: docker push --all-tags "${{ steps.meta.outputs.repo }}"
+      - name: Resumo
+        run: |
+          {
+            echo "### 📦 Imagem publicada"
+            echo "\`${{ steps.meta.outputs.image }}\`"
+            echo ""
+            echo "Versão (commit): \`${{ steps.meta.outputs.versao }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-staging:
+    name: "CD · Deploy em staging (Docker Compose)"
+    needs: publicar-imagem
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@v4
+      - name: Login no GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Deploy + smoke test
+        run: scripts/deploy-compose.sh "${{ needs.publicar-imagem.outputs.image }}" "${{ needs.publicar-imagem.outputs.versao }}"
+        env:
+          IMAGE: ${{ needs.publicar-imagem.outputs.image }}
+      - name: Monitoramento · Prometheus coletando a API
+        env:
+          IMAGE: ${{ needs.publicar-imagem.outputs.image }}
+        run: |
+          docker compose --profile monitoring up -d prometheus
+          for _ in $(seq 1 20); do
+            RESULT=$(curl -s 'http://localhost:9090/api/v1/query?query=up{job="planos-api"}' || true)
+            if grep -q '"value":\[[0-9.]*,"1"\]' <<<"$RESULT"; then
+              echo "✅ Prometheus: alvo planos-api UP"; echo "$RESULT"
+              curl -s 'http://localhost:9090/api/v1/query?query=planos_http_requests_total' | head -c 1500; echo
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "❌ Prometheus não coletou a API"; exit 1
+      - name: Encerrar ambiente efêmero de staging
+        if: always()
+        env:
+          IMAGE: ${{ needs.publicar-imagem.outputs.image }}
+        run: docker compose --profile monitoring down
+
+  deploy-producao:
+    name: "CD · Deploy em produção (Kubernetes)"
+    needs: [publicar-imagem, deploy-staging]
+    runs-on: ubuntu-latest
+    environment: production     # aprovação manual: Settings → Environments → production
+    concurrency: producao       # nunca dois deploys de produção ao mesmo tempo
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.publicar-imagem.outputs.image }}
+      VERSAO: ${{ needs.publicar-imagem.outputs.versao }}
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@v4
+      - name: Criar cluster Kubernetes (kind)
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: planos
+      - name: Baixar a imagem aprovada em staging
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker pull "$IMAGE"
+      - name: Deploy (rolling update) + smoke test
+        run: KIND_CLUSTER=planos scripts/deploy-k8s.sh "$IMAGE" "$VERSAO"
+      - name: Logging · logs estruturados das réplicas
+        run: kubectl -n planos logs -l app.kubernetes.io/name=planos-api --prefix --tail=5
+      - name: Resiliência · simular deploy com falha (rollback automático)
+        run: |
+          # Imagem inexistente: os pods novos não sobem, os antigos continuam
+          # atendendo (maxUnavailable: 0) e o script desfaz o rollout.
+          if ROLLOUT_TIMEOUT=60s scripts/deploy-k8s.sh "${IMAGE%:*}:tag-inexistente" quebrada; then
+            echo "❌ O deploy quebrado deveria ter falhado"; exit 1
+          fi
+          ATUAL=$(kubectl -n planos get deploy planos-api -o jsonpath='{.spec.template.spec.containers[0].image}')
+          echo "Imagem em execução após o rollback: $ATUAL"
+          [[ "$ATUAL" == "$IMAGE" ]] || { echo "❌ rollback não restaurou $IMAGE"; exit 1; }
+          kubectl -n planos rollout history deployment/planos-api
+          echo "✅ Rollback automático restaurou a versão $VERSAO"
+      - name: Resumo
+        if: always()
+        run: |
+          {
+            echo "### 🚀 Produção (Kubernetes/kind)"
+            echo '```'
+            kubectl -n planos get deploy,pods,svc,hpa -o wide 2>&1 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

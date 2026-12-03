@@ -1,0 +1,11 @@
+# Garante pelo menos 2 pods no ar durante manutenções do cluster (drain de nós).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: planos-api
+  namespace: planos
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: planos-api

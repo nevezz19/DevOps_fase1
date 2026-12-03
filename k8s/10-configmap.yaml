@@ -1,0 +1,10 @@
+# Configuração por ambiente fica FORA da imagem (12-factor): a mesma imagem
+# testada em staging é promovida para produção, mudando apenas este ConfigMap.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: planos-api-config
+  namespace: planos
+data:
+  APP_ENV: "producao"
+  PORT: "8080"
