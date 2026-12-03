@@ -30,9 +30,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Baixar código
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Configurar Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -41,7 +41,7 @@ jobs:
         run: mvn --batch-mode clean verify
       - name: Publicar relatório dos testes
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: relatorios-junit
           path: target/surefire-reports/
@@ -49,7 +49,7 @@ jobs:
       - name: Criar imagem Docker (verificação de build)
         run: docker build --build-arg APP_VERSION=ci -t devops-planos-api:ci .
       - name: Publicar JAR
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: app-jar
           path: target/*.jar
@@ -60,7 +60,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Baixar código
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Instalar Terraform
         uses: hashicorp/setup-terraform@v4
         with:
@@ -80,7 +80,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Baixar código
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: ShellCheck nos scripts de deploy
         run: shellcheck scripts/*.sh
       - name: Validar docker-compose.yml
@@ -104,7 +104,7 @@ jobs:
       versao: ${{ steps.meta.outputs.versao }}
     steps:
       - name: Baixar código
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Definir nome e tags da imagem
         id: meta
         run: |
@@ -152,7 +152,7 @@ jobs:
           skip-setup-trivy: true
       - name: Publicar relatórios de segurança
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: relatorios-seguranca
           path: trivy-*.txt
@@ -180,7 +180,7 @@ jobs:
       packages: read
     steps:
       - name: Baixar código
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Login no GitHub Container Registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
       - name: Deploy + smoke test
@@ -192,11 +192,13 @@ jobs:
           IMAGE: ${{ needs.publicar-imagem.outputs.image }}
         run: |
           docker compose --profile monitoring up -d prometheus
-          for _ in $(seq 1 20); do
-            RESULT=$(curl -s 'http://localhost:9090/api/v1/query?query=up{job="planos-api"}' || true)
+          consulta() { curl -sG --max-time 5 http://localhost:9090/api/v1/query --data-urlencode "query=$1"; }
+          for _ in $(seq 1 30); do
+            RESULT=$(consulta 'up{job="planos-api"}' || true)
             if grep -q '"value":\[[0-9.]*,"1"\]' <<<"$RESULT"; then
               echo "✅ Prometheus: alvo planos-api UP"; echo "$RESULT"
-              curl -s 'http://localhost:9090/api/v1/query?query=planos_http_requests_total' | head -c 1500; echo
+              echo "📈 Requisições registradas pela API:"
+              consulta 'planos_http_requests_total' | head -c 1500; echo
               exit 0
             fi
             sleep 3
@@ -222,7 +224,7 @@ jobs:
       VERSAO: ${{ needs.publicar-imagem.outputs.versao }}
     steps:
       - name: Baixar código
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Criar cluster Kubernetes (kind)
         uses: helm/kind-action@v1
         with:
